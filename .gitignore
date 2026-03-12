@@ -1,0 +1,24 @@
+# Reverse engineered files & tools
+*.xapk
+apktool
+apktool.jar
+ddpai_apktool_res/
+ddpai_extracted/
+ddpai_source/
+extracted_source_apk.tar.xz
+jadx.zip
+jadx_home/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.env
+
+# Node.js
+node_modules/
+dist/
+build/
+.npm
