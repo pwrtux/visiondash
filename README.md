@@ -1,12 +1,12 @@
-# 📹 DDPAI Dashcam Web Dashboard & Tools
+# DDPAI Dashcam Web Dashboard & Tools
 
 ![Python Status](https://img.shields.io/badge/Python-3.8+-blue.svg)
 ![React Status](https://img.shields.io/badge/React-18-blue.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-> *This is a vibe coded project with a human in the loop.* 🤖🤝🧑‍💻
+> *This is a vibe coded project with a human in the loop.* 🤖🤝🧑💻
 
-An unofficial, modern web interface and CLI utility to interact directly with DDPAI Dashcams (tested with v8.2.1 firmware). This project allows you to list, preview, and download recorded videos directly over the dashcam's local Wi-Fi network, bypassing the need for the official mobile app.
+An unofficial, modern web interface and CLI utility to interact directly with DDPAI Dashcams. Ive only tested it with the N5 Dual Model. This project allows you to list, preview, and download recorded videos directly over the dashcam's local Wi-Fi network, bypassing the need for the official mobile app.
 
 ---
 
@@ -53,7 +53,7 @@ The most common issue is the computer not being correctly routed to the dashcam'
 Connect your computer's Wi-Fi to the dashcam's access point (usually named `DDPAI_XXXX`).
 
 ### 2. Verify IP Reachability
-> **Note:** DDPAI uses the somewhat unusual `193.168.0.x` subnet (NOT `192.168.x.x`) to avoid collisions with typical home networks. Your computer will be assigned an IP like `193.168.0.142`.
+> **Note:** DDPAI uses the somewhat unusual `193.168.0.x` subnet (NOT `192.168.x.x`). I really don't know why they chose this subnet. Your computer will be assigned an IP like `193.168.0.142`.
 
 Open your terminal and ping the dashcam:
 ```bash
