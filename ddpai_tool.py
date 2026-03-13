@@ -23,7 +23,24 @@ import sys
 import argparse
 import shutil
 import time
+import logging
 from datetime import datetime
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
+
+logger = logging.getLogger("ddpai")
+
+def setup_logging(debug=False):
+    """Configure logging. In debug mode, show timestamped DEBUG lines to stderr."""
+    level = logging.DEBUG if debug else logging.WARNING
+    handler = logging.StreamHandler(sys.stderr)
+    if debug:
+        fmt = "%(asctime)s [%(levelname)s] %(funcName)s: %(message)s"
+    else:
+        fmt = "[%(levelname)s] %(message)s"
+    handler.setFormatter(logging.Formatter(fmt, datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+    logger.setLevel(level)
 
 # ─── Defaults ────────────────────────────────────────────────────────────────
 
@@ -64,22 +81,36 @@ def api_call(ip, cmd, extra_params=None, timeout=TIMEOUT):
     params = {"cmd": cmd}
     if extra_params:
         params.update(extra_params)
+
+    url = api_url(ip)
+    logger.debug("API request: GET %s  params=%s  timeout=%ds", url, params, timeout)
+    t0 = time.monotonic()
+
     try:
-        resp = requests.get(api_url(ip), params=params, headers=HEADERS, timeout=timeout)
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+        elapsed = time.monotonic() - t0
+        logger.debug("API response: HTTP %d  size=%d bytes  elapsed=%.3fs",
+                     resp.status_code, len(resp.content), elapsed)
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        logger.debug("API parsed JSON: %s", json.dumps(data, indent=2))
+        return data
     except requests.exceptions.ConnectTimeout:
+        logger.debug("Connection timed out after %.3fs to %s", time.monotonic() - t0, ip)
         print(f"{C.RED}✗ Connection timed out.{C.RESET} Is the dashcam Wi-Fi connected?")
         print(f"  Expected IP: {C.BOLD}{ip}{C.RESET}")
         sys.exit(1)
-    except requests.exceptions.ConnectionError:
+    except requests.exceptions.ConnectionError as e:
+        logger.debug("Connection error to %s: %s", ip, e)
         print(f"{C.RED}✗ Connection refused.{C.RESET} Cannot reach {ip}.")
         print(f"  Make sure you're connected to the dashcam's Wi-Fi (DDPAI_XXXX).")
         sys.exit(1)
     except requests.exceptions.HTTPError as e:
+        logger.debug("HTTP error: %s", e)
         print(f"{C.RED}✗ HTTP error:{C.RESET} {e}")
         sys.exit(1)
     except json.JSONDecodeError:
+        logger.debug("Invalid JSON response (first 500 chars): %s", resp.text[:500])
         print(f"{C.RED}✗ Invalid JSON response from dashcam.{C.RESET}")
         print(f"  Raw response: {resp.text[:200]}")
         sys.exit(1)
@@ -120,14 +151,17 @@ def progress_bar(current, total, width=40):
 
 def cmd_info(args):
     """Show device information (model, SN, firmware, MAC, etc.)."""
+    logger.debug("cmd_info called with ip=%s", args.ip)
     print_header("Device Info")
 
     data = api_call(args.ip, "API_GetBaseInfo")
     info = data.get("data", data)
+    logger.debug("BaseInfo raw data type=%s", type(info).__name__)
     if isinstance(info, str):
         try:
             info = json.loads(info)
         except json.JSONDecodeError:
+            logger.debug("Failed to parse info string as JSON, using raw data")
             info = data
 
     fields = [
@@ -143,10 +177,12 @@ def cmd_info(args):
         print_kv(label, val)
 
     # Also try G_DEV_TYPE for additional info
+    logger.debug("Fetching G_DEV_TYPE for additional info")
     data2 = api_call(args.ip, "G_DEV_TYPE")
     if data2:
         print()
         extra = data2.get("data", data2)
+        logger.debug("G_DEV_TYPE extra data type=%s", type(extra).__name__)
         if isinstance(extra, str):
             try:
                 extra = json.loads(extra)
@@ -162,11 +198,49 @@ def cmd_info(args):
                 print_kv(key, val)
 
 
+def _try_config_cgi_storage(ip):
+    """Try the Config.cgi endpoint used by NVT/MStar-based firmware.
+    Returns a dict of parsed key-value pairs, or None on failure.
+    URL: /vcam/Config.cgi?action=get&property=Camera.Menu.SD0.*
+    Response format is key=value per line (not JSON).
+    """
+    url = f"http://{ip}/vcam/Config.cgi"
+    params = {"action": "get", "property": "Camera.Menu.SD0.*"}
+    logger.debug("Config.cgi request: GET %s  params=%s", url, params)
+
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+        logger.debug("Config.cgi response: HTTP %d  size=%d bytes", resp.status_code, len(resp.content))
+        resp.raise_for_status()
+        text = resp.text.strip()
+        logger.debug("Config.cgi body:\n%s", text)
+
+        if not text:
+            return None
+
+        # Parse key=value lines  (e.g. "Camera.Menu.SD0.total=119168")
+        result = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if "=" in line:
+                key, _, val = line.partition("=")
+                # Use the short key after the last dot for display
+                short_key = key.rsplit(".", 1)[-1] if "." in key else key
+                result[short_key] = val
+
+        return result if result else None
+
+    except Exception as e:
+        logger.debug("Config.cgi storage request failed: %s: %s", type(e).__name__, e)
+        return None
+
+
 def cmd_storage(args):
     """Show SD card storage information."""
+    logger.debug("cmd_storage called with ip=%s", args.ip)
     print_header("Storage Info")
 
-    # Try multiple endpoints — different firmware versions respond to different ones
+    # Strategy 1: Dedicated storage endpoints (JSON)
     endpoints = [
         ("API_GetStorageInfo", None),
         ("API_GeneralQuery", None),
@@ -174,9 +248,10 @@ def cmd_storage(args):
 
     for cmd, extra in endpoints:
         try:
+            logger.debug("Trying storage endpoint: %s", cmd)
             data = api_call(args.ip, cmd, extra)
             err = data.get("errcode", data.get("error", -1))
-            # Skip if the dashcam returned an error code
+            logger.debug("Storage endpoint %s returned errcode=%s", cmd, err)
             if err not in (0, -1, None, "0"):
                 continue
 
@@ -188,34 +263,117 @@ def cmd_storage(args):
                     info = data
 
             if isinstance(info, dict) and len(info) > 1:
-                # Pretty-print known storage fields
-                size_keys = {"capacity", "surplus", "spare", "total", "free", "used",
-                             "sdCapacity", "sdSpare", "extSdCapacity", "extSdSpare",
-                             "emmcCapacity", "emmcSpare"}
-                for key, val in info.items():
-                    display = val
-                    # Auto-format values that look like MB/KB sizes
-                    if key.lower() in {k.lower() for k in size_keys}:
-                        try:
-                            display = f"{val} ({human_size(int(val) * 1024 * 1024)})"
-                        except (ValueError, TypeError):
-                            pass
-                    print_kv(key, display)
+                _print_storage_fields(info)
                 return
         except SystemExit:
             raise
-        except Exception:
+        except Exception as e:
+            logger.debug("Storage endpoint %s raised %s: %s", cmd, type(e).__name__, e)
             continue
 
+    # Strategy 2: Extract storage fields from API_GetBaseInfo (includes sdcapacity/sdspare)
+    logger.debug("Dedicated storage endpoints failed, trying API_GetBaseInfo")
+    try:
+        data = api_call(args.ip, "API_GetBaseInfo")
+        info = data.get("data", data)
+        if isinstance(info, str):
+            try:
+                info = json.loads(info)
+            except json.JSONDecodeError:
+                info = data
+
+        if isinstance(info, dict):
+            # Extract only storage-related fields from base info
+            storage_keys = [
+                ("sdcapacity", "SD Capacity"),
+                ("sdspare", "SD Free"),
+                ("ext_sdcapacity", "Ext SD Capacity"),
+                ("ext_sdspare", "Ext SD Free"),
+                ("ext_emmccapacity", "eMMC Capacity"),
+                ("ext_emmcspare", "eMMC Free"),
+                ("sdbrand", "SD Brand"),
+                ("totalweartime", "Total Wear Time"),
+                ("degreeofwear", "Wear Degree"),
+                ("remainlifetimedegree", "Remaining Lifetime"),
+            ]
+            found = {}
+            for raw_key, label in storage_keys:
+                val = info.get(raw_key)
+                if val is not None and val != "" and val != 0:
+                    found[label] = val
+
+            if found:
+                logger.debug("Found storage fields in API_GetBaseInfo: %s", list(found.keys()))
+                for label, val in found.items():
+                    display = val
+                    # These values from API_GetBaseInfo are in KB
+                    if any(kw in label.lower() for kw in ("capacity", "free")):
+                        try:
+                            val_int = int(val)
+                            display = f"{val} KB ({human_size(val_int * 1024)})"
+                        except (ValueError, TypeError):
+                            pass
+                    print_kv(label, display)
+
+                # Also show SD card state if available
+                sdcap = info.get("sdcapacity", 0)
+                try:
+                    sdcap = int(sdcap)
+                except (ValueError, TypeError):
+                    sdcap = 0
+                if sdcap == 0:
+                    print(f"\n  {C.YELLOW}⚠ SD card not detected or capacity is 0{C.RESET}")
+                elif sdcap < 0:
+                    print(f"\n  {C.YELLOW}⚠ SD card needs formatting{C.RESET}")
+                return
+    except SystemExit:
+        raise
+    except Exception as e:
+        logger.debug("API_GetBaseInfo storage extraction failed: %s: %s", type(e).__name__, e)
+
+    # Strategy 3: Config.cgi endpoint (NVT/MStar chipset firmware)
+    logger.debug("Trying Config.cgi storage query")
+    config_data = _try_config_cgi_storage(args.ip)
+    if config_data:
+        _print_storage_fields(config_data)
+        return
+
     # Last resort: dump raw JSON from the first endpoint that responds
-    print(f"  {C.YELLOW}⚠ Could not parse storage info. Raw response:{C.RESET}")
+    print(f"  {C.YELLOW}⚠ Could not retrieve storage info from any endpoint.{C.RESET}")
+    print(f"  {C.DIM}Tried: API_GetStorageInfo, API_GeneralQuery, API_GetBaseInfo, Config.cgi{C.RESET}")
+    print(f"\n  {C.YELLOW}Raw API_GetStorageInfo response:{C.RESET}")
     data = api_call(args.ip, "API_GetStorageInfo")
     print(json.dumps(data, indent=2))
+
+
+def _print_storage_fields(info):
+    """Pretty-print storage info from a dict of fields."""
+    size_keys = {"capacity", "surplus", "spare", "total", "free", "used",
+                 "sdCapacity", "sdSpare", "extSdCapacity", "extSdSpare",
+                 "emmcCapacity", "emmcSpare"}
+    for key, val in info.items():
+        if key in ("errcode", "data"):
+            continue
+        display = val
+        # Auto-format capacity fields. BaseInfo gives KB.
+        if key.lower() in {k.lower() for k in size_keys}:
+            try:
+                val_int = int(val)
+                # If it's a huge number, it's bytes. If it's normal, KB.
+                # Just formatting it generic. Let's assume KB for BaseInfo keys like sdcapacity
+                if "sd" in key.lower() or "emmc" in key.lower():
+                    display = f"{val} KB ({human_size(val_int * 1024)})"
+                else:
+                    display = f"{val} raw ({human_size(val_int)})"
+            except (ValueError, TypeError):
+                pass
+        print_kv(key, display)
 
 
 def _get_file_list(ip, rear=False):
     """Fetch the full file list from the dashcam. Returns a list of dicts."""
     cmd_name = "APP_PlaybackListReq_RearCam" if rear else "APP_PlaybackListReq"
+    logger.debug("Fetching file list: cmd=%s rear=%s", cmd_name, rear)
     data = api_call(ip, cmd_name)
 
     # The response can nest files under "file", "data", or at the top level
@@ -227,14 +385,25 @@ def _get_file_list(ip, rear=False):
         except json.JSONDecodeError:
             return []
 
+    if isinstance(files, dict):
+        # Some firmwares wrap the list inside a dict, e.g. {"list": [...]} or under other keys
+        logger.debug("File list is a dict with keys: %s", list(files.keys()))
+        files = files.get("list", files.get("file", files.get("data", [])))
+
     if not isinstance(files, list):
+        logger.debug("File list is not a list (type=%s), returning empty", type(files).__name__)
+        # If it's still a dict, let's log the full thing so we can see what it actually is
+        if isinstance(files, dict):
+            logger.debug("Dict content: %s", json.dumps(files)[:500])
         return []
 
+    logger.debug("Got %d files from dashcam", len(files))
     return files
 
 
 def cmd_list(args):
     """List recorded video files."""
+    logger.debug("cmd_list called with ip=%s rear=%s", args.ip, args.rear)
     cam_label = "Rear" if args.rear else "Front"
     print_header(f"Recorded Videos ({cam_label} Camera)")
 
@@ -278,6 +447,7 @@ def cmd_list(args):
 
 def cmd_events(args):
     """List collision/event recordings."""
+    logger.debug("cmd_events called with ip=%s rear=%s", args.ip, args.rear)
     cmd_name = "APP_EventListReq_RearCam" if args.rear else "APP_EventListReq"
     cam_label = "Rear" if args.rear else "Front"
     print_header(f"Event Recordings ({cam_label} Camera)")
@@ -320,6 +490,7 @@ def cmd_events(args):
 
 def cmd_snapshot(args):
     """Capture a snapshot from the live camera feed."""
+    logger.debug("cmd_snapshot called with ip=%s output=%s", args.ip, args.output)
     print_header("Capture Snapshot")
     print(f"  Sending capture command...")
 
@@ -333,16 +504,20 @@ def cmd_snapshot(args):
         file_path = data.get("path", data.get("file", data.get("data", {}).get("path") if isinstance(data.get("data"), dict) else None))
 
     if file_path:
+        logger.debug("Snapshot file path in response: %s", file_path)
         output = args.output or f"snapshot_{int(time.time())}.jpg"
         url = f"http://{args.ip}/{file_path.lstrip('/')}"
+        logger.debug("Downloading snapshot from %s -> %s", url, output)
         print(f"  Downloading snapshot from {url}...")
         try:
             resp = requests.get(url, headers=HEADERS, timeout=30)
             resp.raise_for_status()
             with open(output, "wb") as f:
                 f.write(resp.content)
+            logger.debug("Snapshot saved: %s (%d bytes)", output, len(resp.content))
             print(f"  {C.GREEN}✓ Saved to {output}{C.RESET} ({human_size(len(resp.content))})")
         except Exception as e:
+            logger.debug("Snapshot download error: %s", e, exc_info=True)
             print(f"  {C.YELLOW}⚠ Could not download snapshot: {e}{C.RESET}")
     else:
         print(f"  {C.DIM}(No file path in response — snapshot may be saved on the SD card){C.RESET}")
@@ -350,6 +525,7 @@ def cmd_snapshot(args):
 
 def cmd_live(args):
     """Print the RTSP live stream URL."""
+    logger.debug("cmd_live called with ip=%s rear=%s", args.ip, args.rear)
     cam = "rear" if args.rear else "front"
     av_path = "/liveRTSP/av5" if args.rear else "/liveRTSP/av4"
     url = f"rtsp://{args.ip}{av_path}"
@@ -368,6 +544,7 @@ def cmd_live(args):
 
 def cmd_download(args):
     """Download a specific file from the dashcam."""
+    logger.debug("cmd_download called with ip=%s filename=%s output=%s", args.ip, args.filename, args.output)
     filename = args.filename
     output_dir = args.output
     _download_file(args.ip, filename, output_dir)
@@ -375,6 +552,7 @@ def cmd_download(args):
 
 def cmd_download_all(args):
     """Download all available files."""
+    logger.debug("cmd_download_all called with ip=%s rear=%s output=%s", args.ip, args.rear, args.output)
     cam_label = "rear" if args.rear else "front"
     output_dir = args.output
 
@@ -402,6 +580,8 @@ def cmd_download_all(args):
 
 def cmd_download_last(args):
     """Download the N most recent files."""
+    logger.debug("cmd_download_last called with ip=%s rear=%s count=%d output=%s",
+                 args.ip, args.rear, args.count, args.output)
     cam_label = "rear" if args.rear else "front"
     output_dir = args.output
     count = args.count
@@ -455,32 +635,41 @@ def cmd_download_last(args):
 
 def _download_file(ip, filename, output_dir="downloads"):
     """Download a single file with progress bar."""
+    logger.debug("_download_file: filename=%s output_dir=%s", filename, output_dir)
     if not os.path.exists(output_dir):
+        logger.debug("Creating output directory: %s", output_dir)
         os.makedirs(output_dir)
 
     clean = filename.lstrip("/")
     url = f"http://{ip}/{clean}"
     local_path = os.path.join(output_dir, os.path.basename(clean))
+    logger.debug("Download URL: %s -> %s", url, local_path)
 
     # Skip if already downloaded
     if os.path.exists(local_path):
         existing_size = os.path.getsize(local_path)
+        logger.debug("Local file exists: %s (%d bytes), checking remote size", local_path, existing_size)
         # Do a HEAD request to check remote size
         try:
             head = requests.head(url, headers=HEADERS, timeout=TIMEOUT)
             remote_size = int(head.headers.get("Content-Length", 0))
+            logger.debug("Remote size: %d bytes, local size: %d bytes", remote_size, existing_size)
             if remote_size > 0 and existing_size == remote_size:
+                logger.debug("Skipping download — sizes match")
                 print(f"  {C.DIM}⊘ Skipping (already downloaded): {os.path.basename(clean)}{C.RESET}")
                 return True
-        except Exception:
+        except Exception as e:
+            logger.debug("HEAD request failed: %s", e)
             pass
 
     print(f"  {C.CYAN}↓{C.RESET} {os.path.basename(clean)} from {C.DIM}{url}{C.RESET}")
 
+    t0 = time.monotonic()
     try:
         with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
             r.raise_for_status()
             total = int(r.headers.get("Content-Length", 0))
+            logger.debug("Download started: Content-Length=%d", total)
             downloaded = 0
 
             with open(local_path, "wb") as f:
@@ -494,19 +683,26 @@ def _download_file(ip, filename, output_dir="downloads"):
             if total > 0:
                 sys.stdout.write("\n")
 
+        elapsed = time.monotonic() - t0
+        speed = downloaded / elapsed if elapsed > 0 else 0
+        logger.debug("Download complete: %d bytes in %.1fs (%.1f KB/s)",
+                     downloaded, elapsed, speed / 1024)
         print(f"  {C.GREEN}✓ Saved:{C.RESET} {local_path} ({human_size(downloaded)})")
         return True
 
     except requests.exceptions.HTTPError as e:
+        logger.debug("Download HTTP error: %s", e)
         print(f"  {C.RED}✗ HTTP error: {e}{C.RESET}")
         return False
     except Exception as e:
+        logger.debug("Download failed: %s", e, exc_info=True)
         print(f"  {C.RED}✗ Download failed: {e}{C.RESET}")
         return False
 
 
 def cmd_reboot(args):
     """Reboot the dashcam."""
+    logger.debug("cmd_reboot called with ip=%s yes=%s", args.ip, args.yes)
     print_header("Reboot")
 
     if not args.yes:
@@ -522,12 +718,14 @@ def cmd_reboot(args):
 
 def cmd_raw(args):
     """Send a raw API command for experimentation."""
+    logger.debug("cmd_raw called with ip=%s cmd=%s params=%s", args.ip, args.cmd, args.params)
     extra = {}
     if args.params:
         for p in args.params:
             if "=" in p:
                 k, v = p.split("=", 1)
                 extra[k] = v
+        logger.debug("Parsed extra params: %s", extra)
 
     print_header(f"Raw Command: {args.cmd}")
     data = api_call(args.ip, args.cmd, extra if extra else None)
@@ -554,6 +752,8 @@ def main():
 
     parser.add_argument("--ip", default=DEFAULT_IP,
                         help=f"Dashcam IP address (default: {DEFAULT_IP})")
+    parser.add_argument("-d", "--debug", action="store_true",
+                        help="Enable debug mode with verbose logging")
     parser.add_argument("--no-color", action="store_true",
                         help="Disable colored output")
 
@@ -613,6 +813,12 @@ def main():
 
     if args.no_color:
         C.disable()
+
+    setup_logging(debug=args.debug)
+
+    if args.debug:
+        print(f"{C.YELLOW}{C.BOLD}[DEBUG MODE ACTIVE]{C.RESET}")
+        logger.debug("CLI args: %s", vars(args))
 
     if not args.command:
         parser.print_help()
